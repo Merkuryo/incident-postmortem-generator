@@ -1,0 +1,79 @@
+incident:
+  title: "Database Connection Pool Exhaustion - Production API"
+  date: "2024-01-15"
+  severity: P1
+  duration: "2h 15m"
+  services_affected:
+    - user-api
+    - payment-service
+    - notification-service
+
+timeline:
+  - time: "13:45 UTC"
+    event: "payment-service v2.3.1 deployed to production via automated CI/CD pipeline"
+    actor: "Deployment Bot"
+  - time: "14:15 UTC"
+    event: "PostgreSQL active connections reach 180/200 (90% pool utilization) — no alert configured"
+    actor: "Undetected"
+  - time: "14:28 UTC"
+    event: "PostgreSQL connection pool reaches 200/200 (100%) — new connection requests begin queuing and timing out"
+    actor: "Undetected"
+  - time: "14:30 UTC"
+    event: "PagerDuty alert fires: user-api error rate > 10% (threshold: 5% over 3 minutes)"
+    actor: "Automated monitoring"
+  - time: "14:35 UTC"
+    event: "On-call engineer acknowledges PagerDuty alert and opens incident channel #inc-20240115"
+    actor: "Jane Smith (SRE)"
+  - time: "14:40 UTC"
+    event: "Error logs reviewed — all errors are ECONNREFUSED from payment-service to postgres:5432; recent deployments checked"
+    actor: "Jane Smith (SRE)"
+  - time: "14:45 UTC"
+    event: "payment-service v2.3.1 deployment at 13:45 identified as likely culprit; service owner Bob Chen paged"
+    actor: "Jane Smith (SRE)"
+  - time: "14:52 UTC"
+    event: "DBA joins incident; confirms connection pool at 100%; identifies 47 leaked idle connections from payment-service workers"
+    actor: "Maria Torres (DBA)"
+  - time: "14:58 UTC"
+    event: "Code diff for PR #847 reviewed — finally block closing DB connections removed in refactor of retry decorator"
+    actor: "Bob Chen (Payment Service lead)"
+  - time: "15:00 UTC"
+    event: "Decision made to roll back payment-service to v2.3.0; rollback command executed"
+    actor: "Bob Chen, Jane Smith"
+  - time: "15:08 UTC"
+    event: "payment-service v2.3.0 rollback complete and healthy; new connection leaks stop"
+    actor: "Deployment Bot"
+  - time: "15:12 UTC"
+    event: "Leaked connections begin timing out and closing; pool utilization begins declining"
+    actor: "Automated"
+  - time: "15:25 UTC"
+    event: "Connection pool stabilizes at 45/200 (22%); user-api error rate drops below 1%"
+    actor: "Automated monitoring"
+  - time: "15:30 UTC"
+    event: "Incident declared resolved; 30-minute monitoring watch begins"
+    actor: "Jane Smith (SRE)"
+  - time: "16:45 UTC"
+    event: "Post-incident monitoring window ends; no recurrence observed; incident closed"
+    actor: "Jane Smith (SRE)"
+
+impact:
+  users_affected: 12500
+  revenue_impact: "$45,000 estimated (based on payment transaction volume delta vs. 7-day baseline)"
+  slo_breach: true
+  slo_details: "Payment API availability SLO (99.95% monthly) breached; monthly availability dropped to 99.82%"
+  error_rate_peak: "47% at 15:15 UTC"
+  duration_of_impact: "14:30 UTC – 15:25 UTC (55 minutes active degradation)"
+
+root_cause_hypothesis: >
+  Database connection pool exhausted due to a connection leak introduced in payment-service v2.3.1
+  deployed at 13:45 UTC. PR #847 refactored the payment retry decorator but removed the finally
+  block responsible for closing DB connections on psycopg2.OperationalError exceptions. Under
+  production load (~3 req/s), connections leaked at ~10/minute, exhausting the pool of 200 in
+  approximately 45 minutes.
+
+contributing_factors:
+  - "No Prometheus alert configured for PostgreSQL connection pool utilization; pool reached 100% without triggering any page"
+  - "Deployment occurred during an active promotional campaign (13:00–17:00 UTC), compressing the time between leak start and pool exhaustion"
+  - "Staging uses a connection pool of 20 (vs. 200 in production); 15-minute canary soak is insufficient to detect slow-developing resource leaks"
+  - "CI pipeline had no static analysis rule to detect unclosed database connection objects or missing finally blocks"
+  - "payment-service /health endpoint returned HTTP 200 even when DB pool was at 95%+ utilization"
+  - "No circuit breaker between user-api and payment-service; degraded payment-service caused cascading errors in user-api"
